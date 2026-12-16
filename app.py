@@ -1,0 +1,309 @@
+from __future__ import annotations
+import csv, hashlib, json, os, shutil, tempfile, threading, time, uuid, zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Query
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+import ngs_pipeline as ngs
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "runs"
+DATA.mkdir(exist_ok=True)
+JOBS: dict[str, dict[str, Any]] = {}
+LOCK = threading.Lock()
+
+app = FastAPI(title="AsCas12f1 Amplicon NGS Analyzer", version="1.0.0")
+app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+
+WEB_DEFAULTS = dict(ngs.PRESETS["legacy_v1.3"])
+WEB_DEFAULTS.update({"low_depth_pairs": 1000, "qc_min_informative_fraction": 0.01,
+                     "qc_min_mean_identity": 98.0, "qc_max_control_edited": 5.0})
+
+
+def _sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_csv(path: Path, rows: list[dict]):
+    cols = list(dict.fromkeys(k for r in rows for k in r))
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader(); w.writerows(rows)
+
+
+def _guide_cut(reference: str, guide: str, pam: str) -> tuple[str, int, tuple[int,int]]:
+    g = guide.upper().replace("U", "T")
+    if len(g) != 20 or set(g) - set("ACGT"):
+        raise ValueError("Guide spacer must be exactly 20 DNA bases (A/C/G/T; U is converted to T).")
+    p = pam.upper()
+    if not p or set(p) - set(ngs.IUPAC):
+        raise ValueError("PAM must use IUPAC DNA codes.")
+    hits = [("+", i) for i in ngs.find_all(reference, g)]
+    rc = ngs.revcomp(reference)
+    hits += [("-", len(reference) - i - len(g)) for i in ngs.find_all(rc, g)]
+    if len(hits) != 1:
+        raise ValueError(f"Guide must match reference exactly once across both strands; found {len(hits)} matches.")
+    strand, start = hits[0]
+    oriented = reference if strand == "+" else rc
+    o_start = start if strand == "+" else len(reference) - (start + len(g))
+    found = oriented[max(0, o_start-len(p)):o_start]
+    import re
+    if not ngs.iupac_regex(p).fullmatch(found):
+        raise ValueError(f"PAM mismatch: expected {p} immediately 5′ of guide in guide orientation; found '{found}'.")
+    oriented_boundary = o_start + 23
+    cut_after = oriented_boundary if strand == "+" else len(reference) - oriented_boundary
+    if not 1 <= cut_after < len(reference):
+        raise ValueError("Calculated cleavage position falls outside the reference.")
+    return strand, cut_after, (start, start + len(g))
+
+
+def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], input_files: list[Path]):
+    try:
+        with LOCK: JOBS[job_id]["status"] = "validating"
+        fasta = folder / "reference.fasta"
+        fasta.write_text(params["fasta"].strip() + "\n", encoding="utf-8")
+        _, ref = ngs.read_fasta(fasta)
+        guide = params["guide"].strip().upper().replace("U", "T")
+        pam = params["pam"].strip().upper()
+        strand, auto_cut, protospacer = _guide_cut(ref, guide, pam)
+        cut = int(params["cleavage_position"]) if params.get("cleavage_position") else auto_cut
+        if not 1 <= cut < len(ref):
+            raise ValueError(f"Cleavage position must be between 1 and {len(ref)-1}.")
+        if params.get("window_start") and params.get("window_end"):
+            ws, we = int(params["window_start"]), int(params["window_end"])
+        else:
+            ws, we = max(1, cut-30), min(len(ref), cut+30)
+        if not 1 <= ws <= we <= len(ref):
+            raise ValueError("Quantification window must be 1-based inclusive and within the reference.")
+        settings = dict(WEB_DEFAULTS)
+        settings.update(json.loads(params.get("settings_json") or "{}"))
+        config = {
+            "gene": params["gene"].strip() or "Unspecified", "nuclease": "AsCas12f1",
+            "reference_fasta": fasta.name, "guide_rna": guide, "pam_sequence": pam,
+            "cleavage_position": cut,
+            "quantification_window": {"start": ws, "end": we},
+            "preset": "legacy_v1.3", "analysis": settings,
+        }
+        coding = params.get("coding_json")
+        if coding:
+            c = json.loads(coding)
+            if c.get("enabled"):
+                config["coding_region"] = c
+        cfg_path = folder / "config.json"
+        cfg_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        cfg = ngs.load_config(cfg_path)
+        sample_rows = []
+        for i, meta in enumerate(sample_meta):
+            r1, r2 = folder / f"sample_{i+1}_R1.fastq", folder / f"sample_{i+1}_R2.fastq"
+            sample_rows.append({"sample_id": meta["sample_id"], "r1_file": str(r1), "r2_file": str(r2),
+                                "control_type": meta.get("control_type", "none")})
+        with LOCK:
+            JOBS[job_id].update(status="running", progress=0, message="Starting analysis", total_samples=len(sample_rows))
+        aligner = ngs.Aligner(cfg.reference, cfg.analysis)
+        summaries, haps, spectra, dels, ins, reads, qcs, genotype_rows = [], [], [], [], [], [], [], []
+        for si, sample in enumerate(sample_rows):
+            def progress(msg):
+                with LOCK:
+                    JOBS[job_id]["message"] = msg
+                    JOBS[job_id]["progress"] = int(100 * (si + 0.5) / max(1, len(sample_rows)))
+            result = ngs.analyse_sample(sample["sample_id"], sample["r1_file"], sample["r2_file"], cfg,
+                                        aligner=aligner, max_pairs=int(params["max_pairs"]) if params.get("max_pairs") else None,
+                                        progress=progress)
+            hap = ngs.haplotype_rows(result, cfg)
+            summary = ngs.editing_summary_row(result, cfg, sample)
+            summary["Guide_Strand"] = strand
+            summary["Guide_Position_1based"] = f"{protospacer[0]+1}-{protospacer[1]}"
+            summary["Cleavage_After_Base"] = cut
+            summary["Window_1based"] = f"{ws}-{we}"
+            summaries.append(summary); haps.extend(hap)
+            ref_window = cfg.reference[ws-1:we]
+            guide_lo, guide_hi = protospacer
+            pam_lo = (guide_lo-len(pam)) if strand == "+" else (guide_hi+len(pam))
+            marker_chars = []
+            for rp in range(ws-1, we):
+                in_guide = guide_lo <= rp < guide_hi
+                in_pam = (pam_lo <= rp < pam_lo+len(pam)) if strand == "+" else (pam_lo-len(pam) <= rp < pam_lo)
+                marker_chars.append("g" if in_guide else "P" if in_pam else ".")
+            marker_line = "".join(marker_chars)
+            genotype_rows.append({"Sample": sample["sample_id"], "Row": "Reference_markers", "Read_Pair_Count": "",
+                                  "Frequency_Percent": "", "Aligned_Window": ref_window,
+                                  "Markers_PAM_gRNA_cut": marker_line[:max(0,cut-(ws-1))] + "|" + marker_line[max(0,cut-(ws-1)): ]})
+            for hrow in hap:
+                key = tuple(hrow["Variant_Combination"].split(";")) if hrow["Variant_Combination"] != "WT" else ()
+                evs = result["hap_events"].get(key, ())
+                chars = list(ref_window)
+                insertions = {}
+                for event, rightmost in evs:
+                    kind, pos, bases = event
+                    if kind == "DEL":
+                        for rp in range(pos, pos+len(bases)):
+                            if ws-1 <= rp < we: chars[rp-(ws-1)] = "-"
+                    elif kind == "SUB" and ws-1 <= pos < we:
+                        chars[pos-(ws-1)] = bases.lower()
+                    elif kind == "INS":
+                        insertions.setdefault(pos, []).append(bases)
+                aligned = "".join(("".join("^"+x for x in insertions.get(rp, []))) + chars[rp-(ws-1)] for rp in range(ws-1,we))
+                hrow["Aligned_Genotype"] = aligned
+                genotype_rows.append({"Sample": sample["sample_id"], "Row": hrow["Haplotype_ID"],
+                                       "Read_Pair_Count": hrow["Read_Pair_Count"],
+                                       "Frequency_Percent": hrow["Frequency_Percent"],
+                                       "Aligned_Window": aligned, "Markers_PAM_gRNA_cut": ""})
+            spectra.extend(ngs.spectrum_rows(result, cfg))
+            dels.extend(ngs.size_rows(result, cfg, "DEL")); ins.extend(ngs.size_rows(result, cfg, "INS"))
+            reads.extend(result["reads"]); qcs.append(result["qc"])
+        controls = [r for r in summaries if str(r.get("Control_type", "")).lower() in ngs.CONTROL_TYPES]
+        control_background = controls[0].get("Edited_percent") if controls else None
+        for row in summaries:
+            if str(row.get("Control_type", "")).lower() not in ngs.CONTROL_TYPES:
+                row["Control_Background_Edited_percent"] = control_background
+        run_info = {
+            "web_app_version": "1.0.0", "pipeline_version": ngs.__version__,
+            "run_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "gene": config["gene"], "nuclease": "AsCas12f1", "guide": guide, "pam": pam,
+            "guide_strand": strand, "protospacer_1based": [protospacer[0]+1, protospacer[1]],
+            "cleavage_after_base_1based": cut, "quantification_window_1based_inclusive": [ws, we],
+            "reference_sha256": cfg.reference_sha256,
+            "input_sha256": [{"sample_id": sm["sample_id"], "R1": _sha(Path(sm["r1_file"])), "R2": _sha(Path(sm["r2_file"]))} for sm in sample_rows],
+            "effective_analysis_settings": cfg.analysis, "max_pairs": params.get("max_pairs") or None,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "source_pipeline": "Cas12f paired-end amplicon indel pipeline 0.4.0",
+        }
+        (folder / "run_info.json").write_text(json.dumps(run_info, indent=2), encoding="utf-8")
+        position_rows = []
+        for sm in sample_rows:
+            denom = next((x["Informative_Pairs"] for x in summaries if x["Sample"] == sm["sample_id"]), 0) or 0
+            support = {p: {"Deletion_count": 0, "Insertion_count": 0, "Substitution_count": 0} for p in range(ws, we+1)}
+            for row in spectra:
+                if row["Sample"] != sm["sample_id"]: continue
+                typ, pos, count = row["Variant_Type"], row["Reference_Position"], row["Read_Count"]
+                if typ == "Deletion":
+                    positions = range(int(pos), int(pos) + int(row["Deletion_Size"]))
+                    for p in positions:
+                        if p in support: support[p]["Deletion_count"] += count
+                elif typ == "Substitution" and int(pos) in support:
+                    support[int(pos)]["Substitution_count"] += count
+                elif typ == "Insertion":
+                    p = min(we, max(ws, int(pos)))
+                    support[p]["Insertion_count"] += count
+            for p, v in support.items():
+                rp = p - 1
+                pam_region = (protospacer[0]-len(pam) <= rp < protospacer[0]) if strand == "+" else (protospacer[1] <= rp < protospacer[1]+len(pam))
+                guide_region = protospacer[0] <= rp < protospacer[1]
+                position_rows.append({"Sample": sm["sample_id"], "Position_1based": p,
+                    "Relative_to_cut": p-cut, "Guide_region": guide_region, "PAM_region": pam_region, **v,
+                    "Deletion_percent": round(100*v["Deletion_count"]/denom, 4) if denom else None,
+                    "Insertion_percent": round(100*v["Insertion_count"]/denom, 4) if denom else None,
+                    "Substitution_percent": round(100*v["Substitution_count"]/denom, 4) if denom else None})
+        _write_csv(folder / "Summary.csv", summaries)
+        _write_csv(folder / "Haplotypes.csv", haps)
+        _write_csv(folder / "Edited_genotypes.csv", genotype_rows)
+        _write_csv(folder / "Spectrum.csv", spectra)
+        _write_csv(folder / "Position_spectrum.csv", position_rows)
+        _write_csv(folder / "Deletion_distribution.csv", dels)
+        _write_csv(folder / "Insertion_distribution.csv", ins)
+        _write_csv(folder / "Read_classification.csv", reads)
+        _write_csv(folder / "Sample_QC.csv", qcs)
+        sheets = {
+            "Summary": (summaries, None), "Haplotypes": (haps, None), "Edited_genotypes": (genotype_rows, None), "Spectrum": (spectra, None),
+            "Deletion_Insertion": (dels+ins, None), "Read_classification": (reads, None),
+            "Sample_QC": (qcs, None), "Run_info": ([{"key": k, "value": json.dumps(v) if not isinstance(v,str) else v} for k,v in run_info.items()], None),
+        }
+        ngs.write_excel(folder / "AsCas12f1_analysis.xlsx", sheets)
+        with zipfile.ZipFile(folder / "results.zip", "w", zipfile.ZIP_DEFLATED) as z:
+            for f in folder.iterdir():
+                if f.is_file() and f.name not in ("results.zip", "config.json", "reference.fasta") and not f.name.startswith("sample_"):
+                    z.write(f, f.name)
+        with LOCK:
+            JOBS[job_id].update(status="complete", progress=100, message="Analysis complete", summary=summaries,
+                                haplotypes=haps, deletion_distribution=dels, position_spectrum=position_rows, files=[f.name for f in folder.iterdir() if f.is_file() and f.name not in ("config.json", "reference.fasta") and not f.name.startswith("sample_")],
+                                download=f"/api/jobs/{job_id}/download")
+    except Exception as e:
+        with LOCK:
+            JOBS[job_id].update(status="error", progress=100, error=f"{type(e).__name__}: {e}", message="Analysis failed")
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+
+
+@app.post("/api/analyze")
+async def submit_analysis(gene: str = Form(...), fasta: str = Form(...), guide: str = Form(...), pam: str = Form("NTTR"),
+                          cleavage_position: str = Form(""), window_start: str = Form(""), window_end: str = Form(""),
+                          settings_json: str = Form("{}"), samples_json: str = Form(...), coding_json: str = Form(""),
+                          max_pairs: str = Form(""), files: list[UploadFile] = File(...)):
+    try:
+        samples = json.loads(samples_json)
+        if not isinstance(samples, list) or not samples:
+            raise ValueError("At least one sample is required.")
+        if len(files) != 2 * len(samples):
+            raise ValueError("Upload exactly two FASTQ files (R1 then R2) for every sample row.")
+        ids = [s.get("sample_id", "").strip() for s in samples]
+        if any(not x for x in ids) or len(set(ids)) != len(ids):
+            raise ValueError("Sample IDs must be non-empty and unique.")
+        jid = uuid.uuid4().hex[:12]; folder = DATA / jid; folder.mkdir()
+        for i, sample in enumerate(samples):
+            for mate, up in (("R1", files[2*i]), ("R2", files[2*i+1])):
+                suffix = ".fastq.gz" if up.filename.lower().endswith(".gz") else ".fastq"
+                dest = folder / f"sample_{i+1}_{mate}{suffix}"
+                with dest.open("wb") as out:
+                    while chunk := await up.read(1024*1024): out.write(chunk)
+                normalized = folder / f"sample_{i+1}_{mate}.fastq"
+                if suffix.endswith(".gz"):
+                    import gzip
+                    with gzip.open(dest, "rb") as src, normalized.open("wb") as dst: shutil.copyfileobj(src, dst, 1024*1024)
+                    dest.unlink()
+                else: dest.rename(normalized)
+        params = {"gene": gene, "fasta": fasta, "guide": guide, "pam": pam,
+                  "cleavage_position": cleavage_position, "window_start": window_start, "window_end": window_end,
+                  "settings_json": settings_json, "coding_json": coding_json, "max_pairs": max_pairs}
+        with LOCK: JOBS[jid] = {"status":"queued", "progress":0, "message":"Queued", "created":time.time()}
+        t = threading.Thread(target=_run_job, args=(jid, folder, params, samples, files), daemon=True); t.start()
+        return {"job_id": jid, "status":"queued"}
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str):
+    with LOCK:
+        if job_id not in JOBS: raise HTTPException(404, "Job not found")
+        return dict(JOBS[job_id])
+
+
+@app.get("/api/jobs/{job_id}/download")
+def download(job_id: str):
+    with LOCK:
+        if job_id not in JOBS: raise HTTPException(404, "Job not found")
+        if JOBS[job_id]["status"] != "complete": raise HTTPException(409, "Job is not complete")
+    path = DATA / job_id / "results.zip"
+    return FileResponse(path, filename=f"AsCas12f1_{job_id}_results.zip", media_type="application/zip")
+
+
+@app.get("/api/health")
+def health(): return {"status":"ok", "pipeline_version":ngs.__version__, "web_app_version":"1.0.0"}
+
+
+@app.get("/api/jobs/{job_id}/reads")
+def read_rows(job_id: str, q: str = Query(""), classification: str = Query(""), offset: int = 0, limit: int = 100):
+    with LOCK:
+        if job_id not in JOBS: raise HTTPException(404, "Job not found")
+        if JOBS[job_id]["status"] != "complete": raise HTTPException(409, "Job is not complete")
+    path = DATA / job_id / "Read_classification.csv"
+    found, total = [], 0
+    ql = q.lower()
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            if classification and row.get("classification") != classification: continue
+            if ql and ql not in json.dumps(row).lower(): continue
+            if total >= offset and len(found) < max(1, min(limit, 500)): found.append(row)
+            total += 1
+    return {"total": total, "offset": offset, "rows": found}
