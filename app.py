@@ -68,16 +68,25 @@ def _guide_cut(reference: str, guide: str, pam: str) -> tuple[str, int, tuple[in
 
 def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
                                max_pairs: int | None = None) -> tuple[str, dict]:
-    """Build a conservative full-amplicon consensus from overlapping unedited PE reads."""
-    from collections import Counter
+    """Build an unedited consensus from overlapping PE reads on a shared R1 coordinate axis.
+
+    Read lengths may vary between pairs. Do not discard a pair merely because its
+    inferred outer span differs from the first pair; accumulate each observed
+    base at its actual coordinate and require genuine majority support.
+    """
+    from collections import Counter, defaultdict
     from itertools import islice
+
     min_overlap, max_mismatch_fraction, min_pairs = 12, 0.08, 20
-    pileup = None
-    expected_start = expected_end = None
-    accepted = rejected = total = 0
+    pileup = defaultdict(Counter)
+    total = accepted = rejected = 0
+    min_position = 0
+    max_position = 0
+
     pairs = ngs.read_pairs(r1_path, r2_path)
     if max_pairs:
         pairs = islice(pairs, int(max_pairs))
+
     for read_id, (s1, q1), (s2, q2) in pairs:
         total += 1
         s2, q2 = ngs.revcomp(s2), list(reversed(q2))
@@ -97,59 +106,89 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
             score = len(compared) - 3*mismatches + overlap*0.001
             if best is None or score > best[0]:
                 best = (score, offset)
+
         if best is None:
             rejected += 1
             continue
+
         offset = best[1]
-        start, end = min(0, offset), max(len(s1), offset + len(s2))
-        if expected_start is None:
-            expected_start, expected_end = start, end
-            pileup = [Counter() for _ in range(end-start)]
-        if start != expected_start or end != expected_end:
-            rejected += 1
-            continue
-        for pos in range(start, end):
-            i, j = pos, pos-offset
+        pair_bases = {}
+        for pos in range(min(0, offset), max(len(s1), offset + len(s2))):
+            i, j = pos, pos - offset
             b1 = s1[i] if 0 <= i < len(s1) else None
             b2 = s2[j] if 0 <= j < len(s2) else None
             if b1 and b2:
-                if b1 == b2: base = b1
-                elif q1[i] > q2[j]: base = b1
-                elif q2[j] > q1[i]: base = b2
-                else: base = "N"
+                if b1 == b2:
+                    base = b1
+                elif q1[i] > q2[j]:
+                    base = b1
+                elif q2[j] > q1[i]:
+                    base = b2
+                else:
+                    base = None
             else:
-                base = b1 or b2 or "N"
+                base = b1 or b2
             if base in "ACGT":
-                pileup[pos-start][base] += 1
+                pair_bases[pos] = base
+
+        if not pair_bases:
+            rejected += 1
+            continue
+        for pos, base in pair_bases.items():
+            pileup[pos][base] += 1
+        min_position = min(min_position, min(pair_bases))
+        max_position = max(max_position, max(pair_bases) + 1)
         accepted += 1
+
     if total == 0:
         raise ValueError("Unedited control FASTQ contains no read pairs.")
     if accepted < min_pairs:
-        raise ValueError(f"Only {accepted}/{total} unedited read pairs merged; at least {min_pairs} are required. Check R1/R2 orientation, overlap and quality.")
-    fraction = accepted / total
-    # Do not reject an otherwise usable control solely because paired-end reads
-    # do not overlap in >=80% of pairs. The downstream analyzer aligns R1/R2
-    # independently; only merged control pairs contribute to this auto-reference.
-    # Keep the hard minimum and ambiguity checks below so an unsupported or
-    # unreliable consensus still fails explicitly.
+        raise ValueError(
+            f"Only {accepted}/{total} unedited read pairs provided usable overlapping evidence; "
+            f"at least {min_pairs} are required. Check R1/R2 orientation, overlap and quality."
+        )
+
     consensus, ambiguous = [], []
-    for pos, counts in enumerate(pileup):
+    low_coverage = []
+    for pos in range(min_position, max_position):
+        counts = pileup.get(pos, Counter())
         depth = sum(counts.values())
-        if not depth:
-            ambiguous.append(pos+1); consensus.append("N"); continue
+        if depth == 0:
+            ambiguous.append(pos + 1 - min_position)
+            consensus.append("N")
+            continue
         base, count = counts.most_common(1)[0]
-        if count/depth < 0.70:
-            ambiguous.append(pos+1)
+        if count / depth < 0.70:
+            ambiguous.append(pos + 1 - min_position)
         consensus.append(base)
+        if depth < min_pairs:
+            low_coverage.append((pos + 1 - min_position, depth))
+
     if ambiguous:
-        raise ValueError(f"Unedited consensus has {len(ambiguous)} ambiguous positions (first: {ambiguous[:10]}). Majority support must be at least 70%.")
+        preview = ambiguous[:10]
+        raise ValueError(
+            f"Unedited consensus has {len(ambiguous)} ambiguous positions "
+            f"(first: {preview}); these positions lack >=70% majority support. "
+            f"Usable pairs: {accepted}/{total}. Check whether the control FASTQ "
+            "contains one clean amplicon and correctly paired R1/R2 reads."
+        )
+
     sequence = "".join(consensus)
-    if len(sequence) < 2*WEB_DEFAULTS["anchor_length"]+1:
+    if len(sequence) < 2 * WEB_DEFAULTS["anchor_length"] + 1:
         raise ValueError(f"Consensus amplicon is too short ({len(sequence)} bp).")
-    out_fasta.write_text(f">Unedited_Control_consensus_{len(sequence)}bp\n{sequence}\n", encoding="utf-8")
-    return sequence, {"control_pairs_total": total, "control_pairs_merged": accepted,
-                      "control_pairs_rejected": rejected, "control_merge_fraction": round(fraction,5),
-                      "consensus_length_bp": len(sequence), "minimum_majority_support": 0.70}
+    out_fasta.write_text(
+        f">Unedited_Control_consensus_{len(sequence)}bp\\n{sequence}\\n",
+        encoding="utf-8"
+    )
+    return sequence, {
+        "control_pairs_total": total,
+        "control_pairs_merged": accepted,
+        "control_pairs_rejected": rejected,
+        "control_merge_fraction": round(accepted / total, 5),
+        "consensus_length_bp": len(sequence),
+        "minimum_majority_support": 0.70,
+        "low_coverage_positions": low_coverage,
+    }
 
 
 def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], input_files: list[Path]):
