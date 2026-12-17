@@ -127,8 +127,11 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
     if accepted < min_pairs:
         raise ValueError(f"Only {accepted}/{total} unedited read pairs merged; at least {min_pairs} are required. Check R1/R2 orientation, overlap and quality.")
     fraction = accepted / total
-    if fraction < 0.80:
-        raise ValueError(f"Only {fraction:.1%} of unedited read pairs merged (minimum 80%).")
+    # Do not reject an otherwise usable control solely because paired-end reads
+    # do not overlap in >=80% of pairs. The downstream analyzer aligns R1/R2
+    # independently; only merged control pairs contribute to this auto-reference.
+    # Keep the hard minimum and ambiguity checks below so an unsupported or
+    # unreliable consensus still fails explicitly.
     consensus, ambiguous = [], []
     for pos, counts in enumerate(pileup):
         depth = sum(counts.values())
