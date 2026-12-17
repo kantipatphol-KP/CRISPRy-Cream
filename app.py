@@ -177,7 +177,7 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
         elif cut is not None:
             ws, we = max(1, cut-30), min(len(ref), cut+30)
         else:
-            ws, we = 1, len(ref)
+            ws, we = WEB_DEFAULTS["anchor_length"] + 1, len(ref) - WEB_DEFAULTS["anchor_length"]
         if not 1 <= ws <= we <= len(ref):
             raise ValueError("Quantification window must be within the consensus reference.")
         settings = dict(WEB_DEFAULTS)
@@ -291,8 +291,8 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
                     support[p]["Insertion_count"] += count
             for p, v in support.items():
                 rp = p - 1
-                pam_region = (protospacer[0]-len(pam) <= rp < protospacer[0]) if strand == "+" else (protospacer[1] <= rp < protospacer[1]+len(pam))
-                guide_region = protospacer[0] <= rp < protospacer[1]
+                pam_region = bool(protospacer) and ((protospacer[0]-len(pam_text) <= rp < protospacer[0]) if strand == "+" else (protospacer[1] <= rp < protospacer[1]+len(pam_text)))
+                guide_region = bool(protospacer) and protospacer[0] <= rp < protospacer[1]
                 position_rows.append({"Sample": sm["sample_id"], "Position_1based": p,
                     "Relative_to_cut": p-cut if cut is not None else None, "Guide_region": guide_region, "PAM_region": pam_region, **v,
                     "Deletion_percent": round(100*v["Deletion_count"]/denom, 4) if denom else None,
