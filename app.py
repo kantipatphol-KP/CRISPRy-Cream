@@ -65,33 +65,128 @@ def _guide_cut(reference: str, guide: str, pam: str) -> tuple[str, int, tuple[in
     return strand, cut_after, (start, start + len(g))
 
 
+
+def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
+                               max_pairs: int | None = None) -> tuple[str, dict]:
+    """Build a conservative full-amplicon consensus from overlapping unedited PE reads."""
+    from collections import Counter
+    from itertools import islice
+    min_overlap, max_mismatch_fraction, min_pairs = 12, 0.08, 20
+    pileup = None
+    expected_start = expected_end = None
+    accepted = rejected = total = 0
+    pairs = ngs.read_pairs(r1_path, r2_path)
+    if max_pairs:
+        pairs = islice(pairs, int(max_pairs))
+    for read_id, (s1, q1), (s2, q2) in pairs:
+        total += 1
+        s2, q2 = ngs.revcomp(s2), list(reversed(q2))
+        best = None
+        for offset in range(-len(s2) + min_overlap, len(s1) - min_overlap + 1):
+            lo, hi = max(0, offset), min(len(s1), offset + len(s2))
+            overlap = hi - lo
+            if overlap < min_overlap:
+                continue
+            compared = [(s1[i], s2[i-offset]) for i in range(lo, hi)
+                        if s1[i] in "ACGT" and s2[i-offset] in "ACGT"]
+            if len(compared) < min_overlap:
+                continue
+            mismatches = sum(x != y for x, y in compared)
+            if mismatches / len(compared) > max_mismatch_fraction:
+                continue
+            score = len(compared) - 3*mismatches + overlap*0.001
+            if best is None or score > best[0]:
+                best = (score, offset)
+        if best is None:
+            rejected += 1
+            continue
+        offset = best[1]
+        start, end = min(0, offset), max(len(s1), offset + len(s2))
+        if expected_start is None:
+            expected_start, expected_end = start, end
+            pileup = [Counter() for _ in range(end-start)]
+        if start != expected_start or end != expected_end:
+            rejected += 1
+            continue
+        for pos in range(start, end):
+            i, j = pos, pos-offset
+            b1 = s1[i] if 0 <= i < len(s1) else None
+            b2 = s2[j] if 0 <= j < len(s2) else None
+            if b1 and b2:
+                if b1 == b2: base = b1
+                elif q1[i] > q2[j]: base = b1
+                elif q2[j] > q1[i]: base = b2
+                else: base = "N"
+            else:
+                base = b1 or b2 or "N"
+            if base in "ACGT":
+                pileup[pos-start][base] += 1
+        accepted += 1
+    if total == 0:
+        raise ValueError("Unedited control FASTQ contains no read pairs.")
+    if accepted < min_pairs:
+        raise ValueError(f"Only {accepted}/{total} unedited read pairs merged; at least {min_pairs} are required. Check R1/R2 orientation, overlap and quality.")
+    fraction = accepted / total
+    if fraction < 0.80:
+        raise ValueError(f"Only {fraction:.1%} of unedited read pairs merged (minimum 80%).")
+    consensus, ambiguous = [], []
+    for pos, counts in enumerate(pileup):
+        depth = sum(counts.values())
+        if not depth:
+            ambiguous.append(pos+1); consensus.append("N"); continue
+        base, count = counts.most_common(1)[0]
+        if count/depth < 0.70:
+            ambiguous.append(pos+1)
+        consensus.append(base)
+    if ambiguous:
+        raise ValueError(f"Unedited consensus has {len(ambiguous)} ambiguous positions (first: {ambiguous[:10]}). Majority support must be at least 70%.")
+    sequence = "".join(consensus)
+    if len(sequence) < 2*WEB_DEFAULTS["anchor_length"]+1:
+        raise ValueError(f"Consensus amplicon is too short ({len(sequence)} bp).")
+    out_fasta.write_text(f">Unedited_Control_consensus_{len(sequence)}bp\\n{sequence}\\n", encoding="utf-8")
+    return sequence, {"control_pairs_total": total, "control_pairs_merged": accepted,
+                      "control_pairs_rejected": rejected, "control_merge_fraction": round(fraction,5),
+                      "consensus_length_bp": len(sequence), "minimum_majority_support": 0.70}
+
+
 def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], input_files: list[Path]):
     try:
         with LOCK: JOBS[job_id]["status"] = "validating"
         fasta = folder / "reference.fasta"
-        fasta.write_text(params["fasta"].strip() + "\n", encoding="utf-8")
+        if not sample_meta or str(sample_meta[0].get("control_type", "")).lower() not in ngs.CONTROL_TYPES:
+            raise ValueError("The first uploaded FASTQ pair must be the Unedited Control.")
+        _, consensus_qc = _build_consensus_reference(input_files[0], input_files[1], fasta,
+                                                     int(params["max_pairs"]) if params.get("max_pairs") else None)
         _, ref = ngs.read_fasta(fasta)
-        guide = params["guide"].strip().upper().replace("U", "T")
-        pam = params["pam"].strip().upper()
-        strand, auto_cut, protospacer = _guide_cut(ref, guide, pam)
-        cut = int(params["cleavage_position"]) if params.get("cleavage_position") else auto_cut
-        if not 1 <= cut < len(ref):
-            raise ValueError(f"Cleavage position must be between 1 and {len(ref)-1}.")
-        if params.get("window_start") and params.get("window_end"):
-            ws, we = int(params["window_start"]), int(params["window_end"])
+        guide_text = params.get("guide", "").strip().upper().replace("U", "T")
+        pam_text = params.get("pam", "").strip().upper()
+        if bool(guide_text) != bool(pam_text):
+            raise ValueError("Enter both Guide spacer and PAM, or leave both blank for guide-free analysis.")
+        if guide_text:
+            strand, auto_cut, protospacer = _guide_cut(ref, guide_text, pam_text)
+            cut = int(params["cleavage_position"]) if params.get("cleavage_position") else auto_cut
         else:
+            strand, protospacer = "NOT_PROVIDED", None
+            cut = int(params["cleavage_position"]) if params.get("cleavage_position") else None
+        if cut is not None and not 1 <= cut < len(ref):
+            raise ValueError(f"Cleavage position must be between 1 and {len(ref)-1}.")
+        if params.get("window_start") or params.get("window_end"):
+            if not (params.get("window_start") and params.get("window_end")):
+                raise ValueError("Enter both Window start and Window end, or leave both blank.")
+            ws, we = int(params["window_start"]), int(params["window_end"])
+        elif cut is not None:
             ws, we = max(1, cut-30), min(len(ref), cut+30)
+        else:
+            ws, we = 1, len(ref)
         if not 1 <= ws <= we <= len(ref):
-            raise ValueError("Quantification window must be 1-based inclusive and within the reference.")
+            raise ValueError("Quantification window must be within the consensus reference.")
         settings = dict(WEB_DEFAULTS)
         settings.update(json.loads(params.get("settings_json") or "{}"))
-        config = {
-            "gene": params["gene"].strip() or "Unspecified", "nuclease": "AsCas12f1",
-            "reference_fasta": fasta.name, "guide_rna": guide, "pam_sequence": pam,
-            "cleavage_position": cut,
-            "quantification_window": {"start": ws, "end": we},
-            "preset": "legacy_v1.3", "analysis": settings,
-        }
+        config = {"gene": params["gene"].strip() or "Unspecified", "nuclease": "AsCas12f1",
+                  "reference_fasta": fasta.name, "guide_rna": guide_text or None,
+                  "pam_sequence": pam_text or None, "cleavage_position": cut,
+                  "quantification_window": {"start": ws, "end": we},
+                  "preset": "legacy_v1.3", "analysis": settings}
         coding = params.get("coding_json")
         if coding:
             c = json.loads(coding)
@@ -120,8 +215,8 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
             hap = ngs.haplotype_rows(result, cfg)
             summary = ngs.editing_summary_row(result, cfg, sample)
             summary["Guide_Strand"] = strand
-            summary["Guide_Position_1based"] = f"{protospacer[0]+1}-{protospacer[1]}"
-            summary["Cleavage_After_Base"] = cut
+            summary["Guide_Position_1based"] = f"{protospacer[0]+1}-{protospacer[1]}" if protospacer else "NOT_PROVIDED"
+            summary["Cleavage_After_Base"] = cut if cut is not None else "NOT_ASSESSED"
             summary["Window_1based"] = f"{ws}-{we}"
             summaries.append(summary); haps.extend(hap)
             ref_window = cfg.reference[ws-1:we]
@@ -167,9 +262,9 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
         run_info = {
             "web_app_version": "1.0.0", "pipeline_version": ngs.__version__,
             "run_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "gene": config["gene"], "nuclease": "AsCas12f1", "guide": guide, "pam": pam,
-            "guide_strand": strand, "protospacer_1based": [protospacer[0]+1, protospacer[1]],
-            "cleavage_after_base_1based": cut, "quantification_window_1based_inclusive": [ws, we],
+            "gene": config["gene"], "nuclease": "AsCas12f1", "guide": guide_text or None, "pam": pam_text or None,
+            "guide_strand": strand, "protospacer_1based": [protospacer[0]+1, protospacer[1]] if protospacer else None,
+            "cleavage_after_base_1based": cut, "quantification_window_1based_inclusive": [ws, we],\n            "reference_source": "Unedited Control paired FASTQ consensus", "reference_consensus_qc": consensus_qc,
             "reference_sha256": cfg.reference_sha256,
             "input_sha256": [{"sample_id": sm["sample_id"], "R1": _sha(Path(sm["r1_file"])), "R2": _sha(Path(sm["r2_file"]))} for sm in sample_rows],
             "effective_analysis_settings": cfg.analysis, "max_pairs": params.get("max_pairs") or None,
@@ -219,11 +314,11 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
         ngs.write_excel(folder / "AsCas12f1_analysis.xlsx", sheets)
         with zipfile.ZipFile(folder / "results.zip", "w", zipfile.ZIP_DEFLATED) as z:
             for f in folder.iterdir():
-                if f.is_file() and f.name not in ("results.zip", "config.json", "reference.fasta") and not f.name.startswith("sample_"):
+                if f.is_file() and f.name not in ("results.zip", "config.json") and not f.name.startswith("sample_"):
                     z.write(f, f.name)
         with LOCK:
             JOBS[job_id].update(status="complete", progress=100, message="Analysis complete", summary=summaries,
-                                haplotypes=haps, deletion_distribution=dels, position_spectrum=position_rows, files=[f.name for f in folder.iterdir() if f.is_file() and f.name not in ("config.json", "reference.fasta") and not f.name.startswith("sample_")],
+                                haplotypes=haps, deletion_distribution=dels, position_spectrum=position_rows, files=[f.name for f in folder.iterdir() if f.is_file() and f.name not in ("config.json",) and not f.name.startswith("sample_")],
                                 download=f"/api/jobs/{job_id}/download")
     except Exception as e:
         with LOCK:
@@ -236,7 +331,7 @@ def home():
 
 
 @app.post("/api/analyze")
-async def submit_analysis(gene: str = Form(...), fasta: str = Form(...), guide: str = Form(...), pam: str = Form("NTTR"),
+async def submit_analysis(gene: str = Form(...), guide: str = Form(""), pam: str = Form(""),
                           cleavage_position: str = Form(""), window_start: str = Form(""), window_end: str = Form(""),
                           settings_json: str = Form("{}"), samples_json: str = Form(...), coding_json: str = Form(""),
                           max_pairs: str = Form(""), files: list[UploadFile] = File(...)):
@@ -262,7 +357,7 @@ async def submit_analysis(gene: str = Form(...), fasta: str = Form(...), guide: 
                     with gzip.open(dest, "rb") as src, normalized.open("wb") as dst: shutil.copyfileobj(src, dst, 1024*1024)
                     dest.unlink()
                 else: dest.rename(normalized)
-        params = {"gene": gene, "fasta": fasta, "guide": guide, "pam": pam,
+        params = {"gene": gene, "guide": guide, "pam": pam,
                   "cleavage_position": cleavage_position, "window_start": window_start, "window_end": window_end,
                   "settings_json": settings_json, "coding_json": coding_json, "max_pairs": max_pairs}
         with LOCK: JOBS[jid] = {"status":"queued", "progress":0, "message":"Queued", "created":time.time()}
