@@ -178,7 +178,7 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
     if len(sequence) < 2 * WEB_DEFAULTS["anchor_length"] + 1:
         raise ValueError(f"Consensus amplicon is too short ({len(sequence)} bp).")
     out_fasta.write_text(
-        f">Unedited_Control_consensus_{len(sequence)}bp\\n{sequence}\\n",
+        f">Unedited_Control_consensus_{len(sequence)}bp\n{sequence}\n",
         encoding="utf-8"
     )
     return sequence, {
