@@ -96,8 +96,11 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
             overlap = hi - lo
             if overlap < min_overlap:
                 continue
-            compared = [(s1[i], s2[i-offset]) for i in range(lo, hi)
-                        if s1[i] in "ACGT" and s2[i-offset] in "ACGT"]
+            compared = [
+                (s1[i], s2[i-offset]) for i in range(lo, hi)
+                if isinstance(s1[i], str) and isinstance(s2[i-offset], str)
+                and s1[i] in "ACGT" and s2[i-offset] in "ACGT"
+            ]
             if len(compared) < min_overlap:
                 continue
             mismatches = sum(x != y for x, y in compared)
