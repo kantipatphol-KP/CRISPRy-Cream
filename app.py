@@ -143,7 +143,7 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
     sequence = "".join(consensus)
     if len(sequence) < 2*WEB_DEFAULTS["anchor_length"]+1:
         raise ValueError(f"Consensus amplicon is too short ({len(sequence)} bp).")
-    out_fasta.write_text(f">Unedited_Control_consensus_{len(sequence)}bp\\n{sequence}\\n", encoding="utf-8")
+    out_fasta.write_text(f">Unedited_Control_consensus_{len(sequence)}bp\n{sequence}\n", encoding="utf-8")
     return sequence, {"control_pairs_total": total, "control_pairs_merged": accepted,
                       "control_pairs_rejected": rejected, "control_merge_fraction": round(fraction,5),
                       "consensus_length_bp": len(sequence), "minimum_majority_support": 0.70}
@@ -220,17 +220,17 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
             summary["Window_1based"] = f"{ws}-{we}"
             summaries.append(summary); haps.extend(hap)
             ref_window = cfg.reference[ws-1:we]
-            guide_lo, guide_hi = protospacer
-            pam_lo = (guide_lo-len(pam)) if strand == "+" else (guide_hi+len(pam))
+            guide_lo, guide_hi = protospacer if protospacer else (-1, -1)
+            pam_lo = ((guide_lo-len(pam_text)) if strand == "+" else (guide_hi+len(pam_text))) if protospacer else -1
             marker_chars = []
             for rp in range(ws-1, we):
-                in_guide = guide_lo <= rp < guide_hi
-                in_pam = (pam_lo <= rp < pam_lo+len(pam)) if strand == "+" else (pam_lo-len(pam) <= rp < pam_lo)
+                in_guide = bool(protospacer) and guide_lo <= rp < guide_hi
+                in_pam = bool(protospacer) and ((pam_lo <= rp < pam_lo+len(pam_text)) if strand == "+" else (pam_lo-len(pam_text) <= rp < pam_lo))
                 marker_chars.append("g" if in_guide else "P" if in_pam else ".")
             marker_line = "".join(marker_chars)
             genotype_rows.append({"Sample": sample["sample_id"], "Row": "Reference_markers", "Read_Pair_Count": "",
                                   "Frequency_Percent": "", "Aligned_Window": ref_window,
-                                  "Markers_PAM_gRNA_cut": marker_line[:max(0,cut-(ws-1))] + "|" + marker_line[max(0,cut-(ws-1)): ]})
+                                  "Markers_PAM_gRNA_cut": (marker_line[:max(0,cut-(ws-1))] + "|" + marker_line[max(0,cut-(ws-1)):]) if cut is not None else marker_line})
             for hrow in hap:
                 key = tuple(hrow["Variant_Combination"].split(";")) if hrow["Variant_Combination"] != "WT" else ()
                 evs = result["hap_events"].get(key, ())
@@ -264,7 +264,8 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
             "run_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "gene": config["gene"], "nuclease": "AsCas12f1", "guide": guide_text or None, "pam": pam_text or None,
             "guide_strand": strand, "protospacer_1based": [protospacer[0]+1, protospacer[1]] if protospacer else None,
-            "cleavage_after_base_1based": cut, "quantification_window_1based_inclusive": [ws, we],\n            "reference_source": "Unedited Control paired FASTQ consensus", "reference_consensus_qc": consensus_qc,
+            "cleavage_after_base_1based": cut, "quantification_window_1based_inclusive": [ws, we],
+            "reference_source": "Unedited Control paired FASTQ consensus", "reference_consensus_qc": consensus_qc,
             "reference_sha256": cfg.reference_sha256,
             "input_sha256": [{"sample_id": sm["sample_id"], "R1": _sha(Path(sm["r1_file"])), "R2": _sha(Path(sm["r2_file"]))} for sm in sample_rows],
             "effective_analysis_settings": cfg.analysis, "max_pairs": params.get("max_pairs") or None,
@@ -293,7 +294,7 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
                 pam_region = (protospacer[0]-len(pam) <= rp < protospacer[0]) if strand == "+" else (protospacer[1] <= rp < protospacer[1]+len(pam))
                 guide_region = protospacer[0] <= rp < protospacer[1]
                 position_rows.append({"Sample": sm["sample_id"], "Position_1based": p,
-                    "Relative_to_cut": p-cut, "Guide_region": guide_region, "PAM_region": pam_region, **v,
+                    "Relative_to_cut": p-cut if cut is not None else None, "Guide_region": guide_region, "PAM_region": pam_region, **v,
                     "Deletion_percent": round(100*v["Deletion_count"]/denom, 4) if denom else None,
                     "Insertion_percent": round(100*v["Insertion_count"]/denom, 4) if denom else None,
                     "Substitution_percent": round(100*v["Substitution_count"]/denom, 4) if denom else None})
@@ -345,6 +346,7 @@ async def submit_analysis(gene: str = Form(...), guide: str = Form(""), pam: str
         if any(not x for x in ids) or len(set(ids)) != len(ids):
             raise ValueError("Sample IDs must be non-empty and unique.")
         jid = uuid.uuid4().hex[:12]; folder = DATA / jid; folder.mkdir()
+        saved_files = []
         for i, sample in enumerate(samples):
             for mate, up in (("R1", files[2*i]), ("R2", files[2*i+1])):
                 suffix = ".fastq.gz" if up.filename.lower().endswith(".gz") else ".fastq"
@@ -357,11 +359,12 @@ async def submit_analysis(gene: str = Form(...), guide: str = Form(""), pam: str
                     with gzip.open(dest, "rb") as src, normalized.open("wb") as dst: shutil.copyfileobj(src, dst, 1024*1024)
                     dest.unlink()
                 else: dest.rename(normalized)
+                saved_files.append(normalized)
         params = {"gene": gene, "guide": guide, "pam": pam,
                   "cleavage_position": cleavage_position, "window_start": window_start, "window_end": window_end,
                   "settings_json": settings_json, "coding_json": coding_json, "max_pairs": max_pairs}
         with LOCK: JOBS[jid] = {"status":"queued", "progress":0, "message":"Queued", "created":time.time()}
-        t = threading.Thread(target=_run_job, args=(jid, folder, params, samples, files), daemon=True); t.start()
+        t = threading.Thread(target=_run_job, args=(jid, folder, params, samples, saved_files), daemon=True); t.start()
         return {"job_id": jid, "status":"queued"}
     except Exception as e:
         raise HTTPException(400, str(e))
