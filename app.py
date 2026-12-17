@@ -128,7 +128,8 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
                     base = None
             else:
                 base = b1 or b2
-            if base in "ACGT":
+            # Equal-quality disagreements are intentionally ignored; do not test None with `in`.
+            if base is not None and base in "ACGT":
                 pair_bases[pos] = base
 
         if not pair_bases:
