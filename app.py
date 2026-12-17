@@ -328,7 +328,15 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 @app.post("/api/analyze")
