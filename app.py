@@ -214,7 +214,7 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
         "control_allele_support": allele_support,
         "control_read_haplotypes": [
             {"start_position_0based": start, "sequence": seq, "read_pairs": count}
-            for (start, seq), count in read_haplotypes.most_common(500)
+            for (start, seq), count in read_haplotypes.most_common(5000)
         ],
         "control_coordinate_origin_0based": min_position,
         "low_coverage_positions": low_coverage,
@@ -245,7 +245,7 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
             except ValueError as primary_error:
                 candidates = [
                     x for x in consensus_qc.get("control_read_haplotypes", [])
-                    if x["read_pairs"] >= 2
+                    if x["read_pairs"] >= 1
                 ]
                 valid = []
                 origin = int(consensus_qc["control_coordinate_origin_0based"])
@@ -268,7 +268,7 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
                 if not valid:
                     raise ValueError(
                         f"{primary_error} Scanned {len(candidates)} read-backed merged "
-                        "control fragments (at least 2 supporting read pairs each); "
+                        "control fragments (at least 1 supporting read pair each); "
                         "none contained the exact spacer with the requested PAM. "
                         "The search no longer requires full-amplicon read pairs."
                     ) from primary_error
