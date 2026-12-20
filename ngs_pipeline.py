@@ -147,6 +147,7 @@ ANALYSIS_DEFAULTS = {
     "anchor_min_quality": None,     # if set, every anchor base beside a breakpoint must reach it
     "minimum_merge_overlap": 10,    # R1/R2 overlap needed when neither covers the window alone
     "count_substitutions": True,
+    "ignore_substitution_positions": [],
     "alignment_mode": "semiglobal", # "local" (soft-clips read ends) or "semiglobal"
     "match_score": 2.0,
     "mismatch_score": -4.0,
@@ -751,6 +752,11 @@ def analyse_mate(seq, qual, adapter, aligner, cfg):
             masked.append(pos)
             continue
         if kind == "SUB":
+            # A mixed allele already present in the unedited control is background,
+            # not a sample-specific substitution against the chosen scaffold base.
+            if pos in a.get("ignore_substitution_positions", ()):
+                masked.append(pos)
+                continue
             counted = a["count_substitutions"] or any(
                 lo - DELINS_DISTANCE <= pos < hi + DELINS_DISTANCE for lo, hi in indel_sites)
             if not counted:
