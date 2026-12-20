@@ -732,7 +732,13 @@ def analyse_mate(seq, qual, adapter, aligner, cfg):
     aln = aligner.align(seq)
     q = qual if aln.orientation == "+" else qual[::-1]
     # Identity ignores low-quality mismatches so that noisy bases do not remove whole alleles.
-    mismatches = sum(1 for e, qi in aln.events if e[0] == "SUB" and q[qi] >= a["substitution_quality"])
+    mixed_sites = set(a.get("ignore_substitution_positions", ()))
+    mismatches = sum(
+        1 for e, qi in aln.events
+        if e[0] == "SUB" and e[1] not in mixed_sites and q[qi] >= a["substitution_quality"]
+    )
+    # Differences at positions already polymorphic in the unedited control do not
+    # reduce identity against the single-base alignment scaffold.
     identity = 100.0 * (aln.columns - mismatches) / aln.columns if aln.columns else 0.0
     info = dict(start=aln.start, end=aln.end, orientation=aln.orientation,
                 cigar=aln.cigar, identity=round(identity, 2))
