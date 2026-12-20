@@ -79,6 +79,7 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
 
     min_overlap, max_mismatch_fraction, min_pairs = 12, 0.08, 20
     pileup = defaultdict(Counter)
+    read_haplotypes = Counter()
     total = accepted = rejected = 0
     min_position = 0
     max_position = 0
@@ -138,6 +139,11 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
         if not pair_bases:
             rejected += 1
             continue
+        # Preserve complete read-pair haplotypes as genuine allele candidates.
+        # Used for guide/PAM discovery without relaxing exact-match validation.
+        pair_lo, pair_hi = min(pair_bases), max(pair_bases) + 1
+        if len(pair_bases) == pair_hi - pair_lo:
+            read_haplotypes["".join(pair_bases[pos] for pos in range(pair_lo, pair_hi))] += 1
         for pos, base in pair_bases.items():
             pileup[pos][base] += 1
         min_position = min(min_position, min(pair_bases))
@@ -201,6 +207,10 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
         "mixed_control_positions_1based": mixed_positions,
         "mixed_control_position_count": len(mixed_positions),
         "control_allele_support": allele_support,
+        "control_read_haplotypes": [
+            {"sequence": seq, "read_pairs": count}
+            for seq, count in read_haplotypes.most_common(100)
+        ],
         "low_coverage_positions": low_coverage,
     }
 
@@ -218,8 +228,47 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
         pam_text = params.get("pam", "").strip().upper()
         if bool(guide_text) != bool(pam_text):
             raise ValueError("Enter both Guide spacer and PAM, or leave both blank for guide-free analysis.")
+        guide_allele_qc = None
         if guide_text:
-            strand, auto_cut, protospacer = _guide_cut(ref, guide_text, pam_text)
+            # Test consensus first. If a mixed control allele was hidden by
+            # major-base calling, search complete read-supported control haplotypes.
+            try:
+                strand, auto_cut, protospacer = _guide_cut(ref, guide_text, pam_text)
+            except ValueError as primary_error:
+                candidates = [
+                    x for x in consensus_qc.get("control_read_haplotypes", [])
+                    if len(x["sequence"]) == len(ref) and x["read_pairs"] >= 5
+                ]
+                valid = []
+                for candidate in candidates:
+                    try:
+                        hit = _guide_cut(candidate["sequence"], guide_text, pam_text)
+                        valid.append((candidate["read_pairs"], candidate["sequence"], hit))
+                    except ValueError:
+                        continue
+                if not valid:
+                    raise ValueError(
+                        f"{primary_error} Also checked {len(candidates)} full-length "
+                        "control haplotypes supported by at least 5 read pairs; none "
+                        "contained the exact spacer with the requested PAM."
+                    ) from primary_error
+                valid.sort(key=lambda x: x[0], reverse=True)
+                support, allele_reference, (strand, auto_cut, protospacer) = valid[0]
+                # Keep guide, PAM, cut and alignment coordinates on the same
+                # genuine control-derived allele reference.
+                ref = allele_reference
+                fasta.write_text(
+                    f">Unedited_Control_guide_supported_allele_{len(ref)}bp\n{ref}\n",
+                    encoding="utf-8"
+                )
+                guide_allele_qc = {
+                    "selected_allele_read_pairs": support,
+                    "selected_allele_fraction_of_merged_pairs": round(
+                        support / max(1, consensus_qc["control_pairs_merged"]), 5
+                    ),
+                    "candidate_alleles_checked": len(candidates),
+                    "selection": "highest-support full-length control haplotype with exact spacer and PAM"
+                }
             cut = int(params["cleavage_position"]) if params.get("cleavage_position") else auto_cut
         else:
             strand, protospacer = "NOT_PROVIDED", None
@@ -238,6 +287,8 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
             raise ValueError("Quantification window must be within the consensus reference.")
         settings = dict(WEB_DEFAULTS)
         settings.update(json.loads(params.get("settings_json") or "{}"))
+        if guide_allele_qc:
+            consensus_qc["guide_allele_support"] = guide_allele_qc
         # Do not count inherited HBG1/HBG2 mixed-base sites as de-novo substitutions.
         settings["ignore_substitution_positions"] = [
             int(p) - 1 for p in consensus_qc["mixed_control_positions_1based"]
