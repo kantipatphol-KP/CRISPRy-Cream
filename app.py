@@ -79,6 +79,9 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
 
     min_overlap, max_mismatch_fraction, min_pairs = 12, 0.08, 20
     pileup = defaultdict(Counter)
+    # Store each merged pair's contiguous fragment with its original coordinate.
+    # Paired-end fragments usually do not span the entire amplicon, so they must
+    # not be filtered as if they were full-length consensus haplotypes.
     read_haplotypes = Counter()
     total = accepted = rejected = 0
     min_position = 0
@@ -139,11 +142,13 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
         if not pair_bases:
             rejected += 1
             continue
-        # Preserve complete read-pair haplotypes as genuine allele candidates.
-        # Used for guide/PAM discovery without relaxing exact-match validation.
+        # Preserve contiguous merged read-pair fragments and their shared-axis
+        # coordinates. These fragments can contain the complete guide/PAM even
+        # when no single pair spans the entire amplicon.
         pair_lo, pair_hi = min(pair_bases), max(pair_bases) + 1
         if len(pair_bases) == pair_hi - pair_lo:
-            read_haplotypes["".join(pair_bases[pos] for pos in range(pair_lo, pair_hi))] += 1
+            fragment = "".join(pair_bases[pos] for pos in range(pair_lo, pair_hi))
+            read_haplotypes[(pair_lo, fragment)] += 1
         for pos, base in pair_bases.items():
             pileup[pos][base] += 1
         min_position = min(min_position, min(pair_bases))
@@ -208,9 +213,10 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
         "mixed_control_position_count": len(mixed_positions),
         "control_allele_support": allele_support,
         "control_read_haplotypes": [
-            {"sequence": seq, "read_pairs": count}
-            for seq, count in read_haplotypes.most_common(100)
+            {"start_position_0based": start, "sequence": seq, "read_pairs": count}
+            for (start, seq), count in read_haplotypes.most_common(500)
         ],
+        "control_coordinate_origin_0based": min_position,
         "low_coverage_positions": low_coverage,
     }
 
@@ -230,44 +236,53 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
             raise ValueError("Enter both Guide spacer and PAM, or leave both blank for guide-free analysis.")
         guide_allele_qc = None
         if guide_text:
-            # Test consensus first. If a mixed control allele was hidden by
-            # major-base calling, search complete read-supported control haplotypes.
+            # Test the consensus first. If mixed-site majority calling hides the
+            # exact guide, scan read-backed merged fragments and translate their
+            # local coordinates onto the consensus coordinate axis. Do not require
+            # a read pair to span the entire amplicon.
             try:
                 strand, auto_cut, protospacer = _guide_cut(ref, guide_text, pam_text)
             except ValueError as primary_error:
                 candidates = [
                     x for x in consensus_qc.get("control_read_haplotypes", [])
-                    if len(x["sequence"]) == len(ref) and x["read_pairs"] >= 5
+                    if x["read_pairs"] >= 2
                 ]
                 valid = []
+                origin = int(consensus_qc["control_coordinate_origin_0based"])
                 for candidate in candidates:
                     try:
-                        hit = _guide_cut(candidate["sequence"], guide_text, pam_text)
-                        valid.append((candidate["read_pairs"], candidate["sequence"], hit))
+                        hit_strand, local_cut, local_protospacer = _guide_cut(
+                            candidate["sequence"], guide_text, pam_text
+                        )
+                        offset = int(candidate["start_position_0based"]) - origin
+                        mapped_cut = offset + local_cut
+                        mapped_protospacer = (offset + local_protospacer[0],
+                                              offset + local_protospacer[1])
+                        if not (0 < mapped_cut < len(ref) and
+                                0 <= mapped_protospacer[0] < mapped_protospacer[1] <= len(ref)):
+                            continue
+                        valid.append((candidate["read_pairs"], hit_strand, mapped_cut,
+                                      mapped_protospacer, candidate))
                     except ValueError:
                         continue
                 if not valid:
                     raise ValueError(
-                        f"{primary_error} Also checked {len(candidates)} full-length "
-                        "control haplotypes supported by at least 5 read pairs; none "
-                        "contained the exact spacer with the requested PAM."
+                        f"{primary_error} Scanned {len(candidates)} read-backed merged "
+                        "control fragments (at least 2 supporting read pairs each); "
+                        "none contained the exact spacer with the requested PAM. "
+                        "The search no longer requires full-amplicon read pairs."
                     ) from primary_error
                 valid.sort(key=lambda x: x[0], reverse=True)
-                support, allele_reference, (strand, auto_cut, protospacer) = valid[0]
-                # Keep guide, PAM, cut and alignment coordinates on the same
-                # genuine control-derived allele reference.
-                ref = allele_reference
-                fasta.write_text(
-                    f">Unedited_Control_guide_supported_allele_{len(ref)}bp\n{ref}\n",
-                    encoding="utf-8"
-                )
+                support, strand, auto_cut, protospacer, selected = valid[0]
                 guide_allele_qc = {
-                    "selected_allele_read_pairs": support,
-                    "selected_allele_fraction_of_merged_pairs": round(
+                    "selected_fragment_read_pairs": support,
+                    "selected_fragment_start_1based": int(selected["start_position_0based"]) - origin + 1,
+                    "selected_fragment_length_bp": len(selected["sequence"]),
+                    "selected_fragment_fraction_of_merged_pairs": round(
                         support / max(1, consensus_qc["control_pairs_merged"]), 5
                     ),
-                    "candidate_alleles_checked": len(candidates),
-                    "selection": "highest-support full-length control haplotype with exact spacer and PAM"
+                    "candidate_fragments_checked": len(candidates),
+                    "selection": "highest-support merged control fragment with exact spacer and PAM; coordinates mapped to consensus"
                 }
             cut = int(params["cleavage_position"]) if params.get("cleavage_position") else auto_cut
         else:
