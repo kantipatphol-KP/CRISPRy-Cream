@@ -308,9 +308,14 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
         settings["ignore_substitution_positions"] = [
             int(p) - 1 for p in consensus_qc["mixed_control_positions_1based"]
         ]
+        # If the exact guide exists only on a read-backed mixed-control allele,
+        # load the consensus config in guide-free mode first. load_config() otherwise
+        # re-checks the guide against the major-base consensus and rejects it even
+        # though _guide_cut() already validated spacer+PAM on real control reads.
+        guide_on_consensus = guide_text and not guide_allele_qc
         config = {"gene": params["gene"].strip() or "Unspecified", "nuclease": "AsCas12f1",
-                  "reference_fasta": fasta.name, "guide_rna": guide_text or None,
-                  "pam_sequence": pam_text or None, "cleavage_position": cut,
+                  "reference_fasta": fasta.name, "guide_rna": guide_text if guide_on_consensus else None,
+                  "pam_sequence": pam_text if guide_on_consensus else None, "cleavage_position": cut,
                   "quantification_window": {"start": ws, "end": we},
                   "preset": "legacy_v1.3", "analysis": settings}
         coding = params.get("coding_json")
@@ -321,6 +326,22 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
         cfg_path = folder / "config.json"
         cfg_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
         cfg = ngs.load_config(cfg_path)
+        if guide_text and guide_allele_qc:
+            # Restore the read-validated guide metadata and its consensus-axis
+            # coordinates after generic config validation. The analysis reference
+            # remains the unedited consensus; only guide discovery used the
+            # supported read-backed allele.
+            cfg.guide = guide_text
+            cfg.pam = pam_text
+            cfg.guide_strand = strand
+            cfg.protospacer = protospacer
+            cfg.cleavage_position = cut
+            cfg.raw.update({
+                "guide_rna": guide_text,
+                "pam_sequence": pam_text,
+                "guide_reference_mode": "read_backed_control_fragment",
+                "guide_allele_support": guide_allele_qc,
+            })
         sample_rows = []
         for i, meta in enumerate(sample_meta):
             r1, r2 = folder / f"sample_{i+1}_R1.fastq", folder / f"sample_{i+1}_R2.fastq"
