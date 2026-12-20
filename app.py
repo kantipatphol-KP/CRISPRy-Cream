@@ -152,29 +152,36 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
             f"at least {min_pairs} are required. Check R1/R2 orientation, overlap and quality."
         )
 
-    consensus, ambiguous = [], []
+    consensus, mixed_positions, uncovered_positions = [], [], []
     low_coverage = []
+    allele_support = []
     for pos in range(min_position, max_position):
         counts = pileup.get(pos, Counter())
         depth = sum(counts.values())
+        rel_pos = pos + 1 - min_position
         if depth == 0:
-            ambiguous.append(pos + 1 - min_position)
+            uncovered_positions.append(rel_pos)
             consensus.append("N")
             continue
         base, count = counts.most_common(1)[0]
+        # Keep a deterministic major-base scaffold for alignment, but preserve
+        # mixed sites as control background instead of rejecting the whole run.
         if count / depth < 0.70:
-            ambiguous.append(pos + 1 - min_position)
+            mixed_positions.append(rel_pos)
+        allele_support.append({
+            "position_1based": rel_pos, "depth": depth,
+            "allele_counts": dict(sorted(counts.items())),
+            "major_base": base, "major_fraction": round(count / depth, 5),
+        })
         consensus.append(base)
         if depth < min_pairs:
-            low_coverage.append((pos + 1 - min_position, depth))
+            low_coverage.append((rel_pos, depth))
 
-    if ambiguous:
-        preview = ambiguous[:10]
+    if uncovered_positions:
         raise ValueError(
-            f"Unedited consensus has {len(ambiguous)} ambiguous positions "
-            f"(first: {preview}); these positions lack >=70% majority support. "
-            f"Usable pairs: {accepted}/{total}. Check whether the control FASTQ "
-            "contains one clean amplicon and correctly paired R1/R2 reads."
+            f"Unedited consensus has {len(uncovered_positions)} positions with zero coverage "
+            f"(first: {uncovered_positions[:10]}). These cannot be used as reference bases. "
+            f"Usable pairs: {accepted}/{total}."
         )
 
     sequence = "".join(consensus)
@@ -191,6 +198,9 @@ def _build_consensus_reference(r1_path: Path, r2_path: Path, out_fasta: Path,
         "control_merge_fraction": round(accepted / total, 5),
         "consensus_length_bp": len(sequence),
         "minimum_majority_support": 0.70,
+        "mixed_control_positions_1based": mixed_positions,
+        "mixed_control_position_count": len(mixed_positions),
+        "control_allele_support": allele_support,
         "low_coverage_positions": low_coverage,
     }
 
@@ -228,6 +238,10 @@ def _run_job(job_id: str, folder: Path, params: dict, sample_meta: list[dict], i
             raise ValueError("Quantification window must be within the consensus reference.")
         settings = dict(WEB_DEFAULTS)
         settings.update(json.loads(params.get("settings_json") or "{}"))
+        # Do not count inherited HBG1/HBG2 mixed-base sites as de-novo substitutions.
+        settings["ignore_substitution_positions"] = [
+            int(p) - 1 for p in consensus_qc["mixed_control_positions_1based"]
+        ]
         config = {"gene": params["gene"].strip() or "Unspecified", "nuclease": "AsCas12f1",
                   "reference_fasta": fasta.name, "guide_rna": guide_text or None,
                   "pam_sequence": pam_text or None, "cleavage_position": cut,
